@@ -46,7 +46,10 @@ class NousPortalAdapter(UpstreamAdapter):
 
     def is_authenticated(self) -> bool:
         # Usable inference JWT, OR refresh_token + access_token to recover via the refresh helper.
-        state = self._read_state() or {}
+        try:
+            state = self._read_state() or {}
+        except OSError:
+            return False
         return bool(state.get("agent_key") or (state.get("refresh_token") and state.get("access_token")))
 
     def get_credential(self) -> UpstreamCredential:
@@ -103,6 +106,9 @@ class NousPortalAdapter(UpstreamAdapter):
         try:
             with _auth_store_lock():
                 state = _load_provider_state(_load_auth_store(), "nous")
+        except OSError as exc:
+            logger.warning("proxy: failed to load auth store (I/O error): %s", exc)
+            raise
         except Exception as exc:
             logger.warning("proxy: failed to load auth store: %s", exc)
             return None

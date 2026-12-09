@@ -126,9 +126,9 @@ def _filter_headers(headers, drop: frozenset = _HOP_BY_HOP_HEADERS) -> dict:
     return {key: value for key, value in headers.items() if key.lower() not in drop}
 
 
-async def _open_upstream(request: web.Request, rel_path: str, body: bytes, cred: UpstreamCredential):
-    """Send the request upstream with ``cred``; returns ``(session, response)`` or
-    ``(error_response, None)``."""
+async def _open_upstream(session, request: web.Request, rel_path: str, body: bytes, cred: UpstreamCredential):
+    """Send the request upstream using the shared ``session``; returns ``(response, None)`` or
+    ``(None, error_response)``."""
     upstream_url = f"{cred.base_url.rstrip('/')}{rel_path}"
     if request.query_string:  # preserved verbatim
         upstream_url = f"{upstream_url}?{request.query_string}"
@@ -136,45 +136,39 @@ async def _open_upstream(request: web.Request, rel_path: str, body: bytes, cred:
     fwd_headers["Authorization"] = f"{cred.token_type} {cred.bearer}"
     logger.debug("proxy: forwarding %s %s -> %s (body=%d bytes)", request.method, rel_path, upstream_url, len(body))
     try:
-        session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=300))
-    except Exception as exc:  # pragma: no cover - aiohttp setup issue
-        return _json_error(500, f"proxy session init failed: {exc}"), None
-    try:
         upstream_resp = await session.request(
             request.method, upstream_url, data=body if body else None, headers=fwd_headers, allow_redirects=False
         )
     except RuntimeError as exc:
-        await session.close()
-        return _json_error(500, str(exc)), None
+        return None, _json_error(500, str(exc))
     except aiohttp.ClientError as exc:
-        await session.close()
         logger.warning("proxy: upstream connection failed: %s", exc)
-        return _json_error(502, f"upstream connection failed: {exc}", code="upstream_unreachable"), None
+        return None, _json_error(502, f"upstream connection failed: {exc}", code="upstream_unreachable")
     except TimeoutError:
-        await session.close()
-        return _json_error(504, "upstream request timed out", code="upstream_timeout"), None
-    except Exception:
-        await session.close()
-        raise
-    return session, upstream_resp
+        return None, _json_error(504, "upstream request timed out", code="upstream_timeout")
+    return upstream_resp, None
 
 
-async def _stream_back(request: web.Request, session, upstream_resp) -> web.StreamResponse:
+async def _stream_back(request: web.Request, upstream_resp) -> web.StreamResponse:
     """Relay status + filtered headers, then the body chunk-by-chunk, appending a missing SSE
     ``[DONE]`` only after a clean EOF."""
     resp = web.StreamResponse(
         status=upstream_resp.status, headers=_filter_headers(upstream_resp.headers, _RESPONSE_DROP_HEADERS)
     )
-    await resp.prepare(request)
     done_tracker: Optional[SseDoneTracker] = None
     if content_type_is_sse(upstream_resp.headers):
         done_tracker = SseDoneTracker()
+    clean_eof = False
+    prepared = False
     try:
+        await resp.prepare(request)
+        prepared = True
         async for chunk in upstream_resp.content.iter_any():
             if chunk:
                 if done_tracker is not None:
                     done_tracker.feed(chunk)
                 await resp.write(chunk)
+        clean_eof = True
         if done_tracker is not None and done_tracker.should_append_done():
             try:
                 await resp.write(DONE_SSE_FRAME)
@@ -185,9 +179,15 @@ async def _stream_back(request: web.Request, session, upstream_resp) -> web.Stre
             done_tracker.mark_interrupted()
         logger.warning("proxy: streaming interrupted: %s", exc)
     finally:
-        upstream_resp.release()
-        await session.close()
-    await resp.write_eof()
+        if clean_eof:
+            upstream_resp.release()
+        else:
+            upstream_resp.close()
+    if prepared:
+        try:
+            await resp.write_eof()
+        except (aiohttp.ClientError, ConnectionResetError, OSError):
+            pass
     return resp
 
 
@@ -225,6 +225,25 @@ def create_app(adapter: UpstreamAdapter, bound_host: str = DEFAULT_HOST) -> web.
     app = web.Application(client_max_size=MAX_REQUEST_BYTES, middlewares=[local_only])
     # AppKey: forward-compat with aiohttp versions that strip bare-string keys.
     app[web.AppKey("adapter", UpstreamAdapter)] = adapter
+    client_session_key: web.AppKey[aiohttp.ClientSession] = web.AppKey("client_session", aiohttp.ClientSession)
+
+    def _new_client_session() -> aiohttp.ClientSession:
+        connector = aiohttp.TCPConnector(limit=64, limit_per_host=32, enable_cleanup_closed=True)
+        return aiohttp.ClientSession(
+            connector=connector,
+            timeout=aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=300),
+        )
+
+    async def _on_startup(a: web.Application) -> None:
+        a[client_session_key] = _new_client_session()
+
+    async def _on_cleanup(a: web.Application) -> None:
+        sess = a.get(client_session_key)
+        if sess is not None and not sess.closed:
+            await sess.close()
+
+    app.on_startup.append(_on_startup)
+    app.on_cleanup.append(_on_cleanup)
 
     async def handle_health(request: web.Request) -> web.Response:
         authenticated = await asyncio.to_thread(adapter.is_authenticated)
@@ -239,32 +258,46 @@ def create_app(adapter: UpstreamAdapter, bound_host: str = DEFAULT_HOST) -> web.
             )
         try:
             cred = await asyncio.to_thread(adapter.get_credential)
+        except OSError as exc:
+            logger.error("proxy: system I/O error resolving credentials: %s", exc)
+            return _json_error(503, f"Proxy temporarily unable to read credentials: {exc}", code="proxy_io_error")
         except Exception as exc:
             logger.warning("proxy: credential resolution failed: %s", exc)
             return _json_error(401, str(exc), code="upstream_auth_failed")
         # Body read into memory once (chat/embeddings payloads are small); switch to streaming
         # if large multipart uploads ever need forwarding.
         body = await request.read()
-        session, upstream_resp = await _open_upstream(request, rel_path, body, cred)
-        if upstream_resp is None:
-            return session
-        if upstream_resp.status in {401, 429}:
-            # One-shot retry with a refreshed/rotated credential (Nous: unconditional refresh
-            # POST under the auth lock; xAI: pool rotation).
-            try:
-                retry_cred = await asyncio.to_thread(
-                    adapter.get_retry_credential, failed_credential=cred, status_code=upstream_resp.status
-                )
-            except Exception as exc:
-                logger.warning("proxy: retry credential resolution failed: %s", exc)
-                retry_cred = None
-            if retry_cred is not None:
-                upstream_resp.release()
-                await session.close()
-                session, upstream_resp = await _open_upstream(request, rel_path, body, retry_cred)
-                if upstream_resp is None:
-                    return session
-        return await _stream_back(request, session, upstream_resp)
+        session = request.app.get(client_session_key)
+        if session is None or session.closed:
+            session = _new_client_session()
+            request.app[client_session_key] = session
+        upstream_resp = None
+        try:
+            upstream_resp, err_resp = await _open_upstream(session, request, rel_path, body, cred)
+            if upstream_resp is None:
+                return err_resp
+            if upstream_resp.status in {401, 429}:
+                # One-shot retry with a refreshed/rotated credential (Nous: unconditional refresh
+                # POST under the auth lock; xAI: pool rotation).
+                try:
+                    retry_cred = await asyncio.to_thread(
+                        adapter.get_retry_credential, failed_credential=cred, status_code=upstream_resp.status
+                    )
+                except Exception as exc:
+                    logger.warning("proxy: retry credential resolution failed: %s", exc)
+                    retry_cred = None
+                if retry_cred is not None:
+                    upstream_resp.close()
+                    upstream_resp = None
+                    upstream_resp, err_resp = await _open_upstream(session, request, rel_path, body, retry_cred)
+                    if upstream_resp is None:
+                        return err_resp
+            resp = await _stream_back(request, upstream_resp)
+            upstream_resp = None
+            return resp
+        finally:
+            if upstream_resp is not None:
+                upstream_resp.close()
 
     app.router.add_get("/health", handle_health)  # never goes upstream
     app.router.add_route("*", "/v1/{tail:.*}", handle_proxy)  # forwards if the path is allowed
