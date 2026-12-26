@@ -201,3 +201,30 @@ def test_reference_lists_end_frame_and_camera_are_advertised_only_when_declared(
     assert (props["reference_image_urls"]["maxItems"], props["reference_image_urls"]["minItems"]) == (7, 1)
     assert props["reference_video_urls"]["maxItems"] == 3 and "reference_audio_urls" not in props
     assert props["camera_motion"]["enum"] == ["dolly_in", "static"] and "end_image_url" in props
+
+
+class TestActiveProviderMissDoesNotReloadPlugins:
+    """A home with no video backend misses on every schema build; only a changed plugin tree may force a reload."""
+
+    @staticmethod
+    def _resolve(monkeypatch, tree_changed):
+        from types import SimpleNamespace
+        from tools import video_generation_tool as vt
+
+        calls = []
+        manager = SimpleNamespace(tree_changed=lambda: tree_changed)
+
+        def ensure(force=False):
+            calls.append(force)
+            return manager
+
+        monkeypatch.setattr(vt, "_discovered_registry",
+                            lambda: (SimpleNamespace(get_active_provider=lambda: None), ensure))
+        assert vt._resolve_active_provider() is None
+        return calls
+
+    def test_unchanged_tree_never_forces(self, monkeypatch):
+        assert True not in self._resolve(monkeypatch, tree_changed=False)
+
+    def test_changed_tree_forces_once(self, monkeypatch):
+        assert self._resolve(monkeypatch, tree_changed=True).count(True) == 1

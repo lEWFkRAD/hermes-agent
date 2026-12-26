@@ -112,11 +112,13 @@ def check_video_generation_requirements() -> bool:
 
 
 def _resolve_active_provider():
-    """Active provider or None; a miss forces a discovery refresh (sessions older than the plugin install)."""
+    """Active provider or None; a miss forces a discovery refresh (sessions older than the plugin install),
+    but only when the plugin tree changed since the last sweep: a forced refresh reloads every plugin, and a
+    home with no video backend misses on every schema build (each ``session.resume`` paid for one)."""
     try:
         registry_mod, ensure_discovered = _discovered_registry()
         provider = registry_mod.get_active_provider()
-        if provider is None:
+        if provider is None and ensure_discovered().tree_changed():
             ensure_discovered(force=True)
             provider = registry_mod.get_active_provider()
         return provider
