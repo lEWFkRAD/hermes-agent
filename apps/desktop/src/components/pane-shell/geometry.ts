@@ -1,7 +1,7 @@
 /**
- * Pane geometry — AABB INTERSECTION → WINDOW-CONTROL AWARENESS. The native
- * window controls (macOS traffic lights top-left / Windows-WSLg overlay
- * top-right) are a rectangle in viewport pixels. Any region whose rect
+ * Pane geometry — AABB INTERSECTION → WINDOW-CONTROL AWARENESS. The window
+ * controls (macOS traffic lights top-left; the Windows/Linux/WSLg renderer-drawn
+ * cluster top-right) are a rectangle in viewport pixels. Any region whose rect
  * intersects it must reserve that space and expose a drag strip. One
  * `intersect()` call replaces per-layout inset special cases.
  *
@@ -14,6 +14,8 @@
 import { type RefObject, useLayoutEffect, useState, useSyncExternalStore } from 'react'
 
 import { $layoutTree } from '@/components/pane-shell/tree/store'
+import { onThemeRepaint } from '@/hooks/use-theme-epoch'
+import { browserUiScale, onBrowserZoomSettled } from '@/lib/browser-zoom'
 import { $paneStates } from '@/store/panes'
 import { $connection } from '@/store/session'
 import { $portalShell } from '@/store/shell-variant'
@@ -58,6 +60,32 @@ interface ConnectionLike {
   nativeChrome?: { start: number; top: number; end: number } | null
   nativeOverlayWidth?: number | null
   isFullscreen?: boolean | null
+  customWindowControls?: boolean | null
+}
+
+/**
+ * Whether min/max/close are a renderer-DRAWN cluster (Windows/Linux/WSLg) rather
+ * than native traffic lights. The cluster's stage is a real DOM surface with its
+ * own hit targets, so no layout may paint a `-webkit-app-region: drag` strip over
+ * its rectangle: Electron hit-tests window-drag regions before the page and the
+ * buttons would swallow no hover or press at all.
+ */
+export function windowControlsAreCustom(connection: ConnectionLike | null): boolean {
+  if (connection?.customWindowControls != null) {
+    return connection.customWindowControls
+  }
+
+  return typeof window !== 'undefined' && window.hermesDesktop?.windowControls?.custom === true
+}
+
+/**
+ * The overlap rect to paint as a window-drag strip, or null when min/max/close are renderer-drawn:
+ * that cluster is a live DOM target, and a drag region over its rect would swallow every hover and
+ * press before the page sees them (Windows/Linux/WSLg). macOS traffic lights stay native, so the
+ * strip remains for their overlap.
+ */
+export function windowControlsDragOverlap(overlap: Rect | null): Rect | null {
+  return overlap && !windowControlsAreCustom($connection.get()) ? overlap : null
 }
 
 /**
@@ -90,7 +118,8 @@ export function windowControlsRect(connection: ConnectionLike | null, viewportWi
     return null
   }
 
-  // Windows / WSLg fallback when nativeChrome is absent (older main/tests): native overlay on top-right.
+  // Windows / Linux / WSLg fallback when nativeChrome is absent (older main/tests): the
+  // renderer-drawn cluster owns the top-right corner.
   const overlayWidth = connection?.nativeOverlayWidth ?? 0
 
   if (overlayWidth > 0) {
@@ -212,18 +241,40 @@ const CHAT_SIDEBAR_PANE = 'sessions'
  * measured-var idiom (--composer-measured-height), not per-component JS
  * geometry. Call once from the tree root; returns the disposer.
  */
+/** True when the engine anchors `.portal-session-tab-cluster` and `.hermes-toast-region`
+ *  directly to `--portal-workspace`, so writing `--workspace-left/right` onto `:root`
+ *  (which invalidates style for the entire document on every pane toggle/resize) is unnecessary. */
+function supportsWorkspaceAnchor(): boolean {
+  return (
+    typeof CSS !== 'undefined' &&
+    typeof CSS.supports === 'function' &&
+    CSS.supports('right', 'anchor(--a right, 0px)') &&
+    CSS.supports('width', 'anchor-size(--a width, 0px)')
+  )
+}
+
+const CUSTOM_CSS_ID = 'hermes-desktop-custom-css'
+const WORKSPACE_EDGE_VAR_RE = /--workspace-(?:left|right)\b/
+
+function customSkinReadsWorkspaceEdges(): boolean {
+  return WORKSPACE_EDGE_VAR_RE.test(document.getElementById(CUSTOM_CSS_ID)?.textContent ?? '')
+}
+
 export function publishWorkspaceGeometry(): () => void {
   const root = document.documentElement
+  const anchored = supportsWorkspaceAnchor()
+  let publishingEdges = false
   let el: HTMLElement | null = null
   let lastLeft = NaN
   let lastRight = NaN
-
-  const ro = new ResizeObserver(() => measure())
+  let ro: ResizeObserver | null = null
+  let unsubTree: () => void = () => {}
+  let unsubZoom: () => void = () => {}
 
   const measure = () => {
     // DEFER during a sash drag (see beginSashDrag above) — republished once on
     // release via the onSashDragEnd hook registered below.
-    if (sashDragging()) {
+    if (!publishingEdges || sashDragging()) {
       return
     }
 
@@ -231,13 +282,13 @@ export function publishWorkspaceGeometry(): () => void {
 
     if (next !== el) {
       if (el) {
-        ro.unobserve(el)
+        ro?.unobserve(el)
       }
 
       el = next
 
       if (el) {
-        ro.observe(el)
+        ro?.observe(el)
       }
     }
 
@@ -246,8 +297,9 @@ export function publishWorkspaceGeometry(): () => void {
     }
 
     const r = el.getBoundingClientRect()
-    const left = Math.round(r.left)
-    const right = Math.round(window.innerWidth - r.right)
+    const scale = browserUiScale(el, r)
+    const left = Math.round(r.left / scale)
+    const right = Math.round((window.innerWidth - r.right) / scale)
 
     // Skip unchanged writes: a sash drag fires the RO every frame, and each
     // :root custom-property set dirties style for everything that reads them.
@@ -288,27 +340,54 @@ export function publishWorkspaceGeometry(): () => void {
   // Tree mutations move zones without resizing them (⌘\ flip) — re-measure a
   // frame later, after the DOM committed. RO covers width changes (sash drags,
   // side collapses); window resize covers the rest.
-  const unsubTree = $layoutTree.listen(() => requestAnimationFrame(measure))
+  const setPublishingEdges = (enabled: boolean) => {
+    if (enabled === publishingEdges) {
+      return
+    }
+
+    publishingEdges = enabled
+
+    if (enabled) {
+      ro = new ResizeObserver(() => measure())
+      unsubTree = $layoutTree.listen(() => requestAnimationFrame(measure))
+      unsubZoom = onBrowserZoomSettled(measure)
+      window.addEventListener('resize', measure)
+      measure()
+    } else {
+      window.removeEventListener('resize', measure)
+      ro?.disconnect()
+      ro = null
+      el = null
+      unsubTree()
+      unsubTree = () => {}
+      unsubZoom()
+      unsubZoom = () => {}
+      lastLeft = NaN
+      lastRight = NaN
+      root.style.removeProperty('--workspace-left')
+      root.style.removeProperty('--workspace-right')
+    }
+  }
+
+  const syncEdgePublishing = () => setPublishingEdges(!anchored || customSkinReadsWorkspaceEdges())
   const unsubPanes = $paneStates.subscribe(publishSidebarWidth)
   const unsubShell = $portalShell.listen(publishSidebarWidth)
+  const unsubTheme = anchored ? onThemeRepaint(syncEdgePublishing) : () => {}
   // Drag released → publish the final geometry the deferral above skipped.
   onSashDragEnd = () =>
     requestAnimationFrame(() => {
       measure()
       publishSidebarWidth()
     })
-  window.addEventListener('resize', measure)
-  measure()
+
+  syncEdgePublishing()
 
   return () => {
-    unsubTree()
+    unsubTheme()
     unsubPanes()
     unsubShell()
     onSashDragEnd = null
-    window.removeEventListener('resize', measure)
-    ro.disconnect()
-    root.style.removeProperty('--workspace-left')
-    root.style.removeProperty('--workspace-right')
+    setPublishingEdges(false)
     root.style.removeProperty('--portal-sidebar-width')
   }
 }
